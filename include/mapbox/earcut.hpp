@@ -740,12 +740,14 @@ bool Earcut<N>::pointInTriangle(
 // check if a diagonal between two polygon nodes is valid (lies in polygon interior)
 template <typename N>
 bool Earcut<N>::isValidDiagonal(Node* a, Node* b) {
-    return a->next->i != b->i && a->prev->i != b->i && !intersectsPolygon(a, b) && // dones't intersect other edges
-           ((locallyInside(a, b) && locallyInside(b, a) && middleInside(a, b) &&   // locally visible
-             (area(a->prev, a, b->prev) != 0.0 ||
-              area(a, b->prev, b) != 0.0)) || // does not create opposite-facing sectors
-            (equals(a, b) && area(a->prev, a, a->next) > 0 &&
-             area(b->prev, b, b->next) > 0)); // special zero-length case
+    const bool zeroLength =
+        equals(a, b) && area(a->prev, a, a->next) > 0 && area(b->prev, b, b->next) > 0; // degenerate case
+    return a->next->i != b->i &&
+           (zeroLength ||
+            (locallyInside(a, b) && locallyInside(b, a) &&                         // locally visible
+             (area(a->prev, a, b->prev) != 0.0 || area(a, b->prev, b) != 0.0))) && // no opposite-facing sectors
+           !intersectsPolygon(a, b) &&
+           (zeroLength || middleInside(a, b)); // doesn't intersect other edges, diagonal inside polygon
 }
 
 // signed area of a triangle
@@ -790,11 +792,23 @@ bool Earcut<N>::onSegment(const Node* p, const Node* q, const Node* r) {
 // check if a polygon diagonal intersects any polygon segments
 template <typename N>
 bool Earcut<N>::intersectsPolygon(const Node* a, const Node* b) {
+    // diagonal bbox; an edge whose bbox can't overlap it can't intersect it, so
+    // skip the orientation test for those (the common case — the diagonal is short)
+    const double minX = std::min(a->x, b->x);
+    const double maxX = std::max(a->x, b->x);
+    const double minY = std::min(a->y, b->y);
+    const double maxY = std::max(a->y, b->y);
+
     const Node* p = a;
     do {
-        if (p->i != a->i && p->next->i != a->i && p->i != b->i && p->next->i != b->i && intersects(p, p->next, a, b))
-            return true;
-        p = p->next;
+        const Node* n = p->next;
+        if ((p->x > maxX && n->x > maxX) || (p->x < minX && n->x < minX) || (p->y > maxY && n->y > maxY) ||
+            (p->y < minY && n->y < minY)) {
+            p = n;
+            continue;
+        }
+        if (p->i != a->i && n->i != a->i && p->i != b->i && n->i != b->i && intersects(p, n, a, b)) return true;
+        p = n;
     } while (p != a);
 
     return false;
@@ -812,13 +826,12 @@ template <typename N>
 bool Earcut<N>::middleInside(const Node* a, const Node* b) {
     const Node* p = a;
     bool inside = false;
-    double px = (a->x + b->x) / 2;
-    double py = (a->y + b->y) / 2;
+    const double px = (a->x + b->x) / 2;
+    const double py = (a->y + b->y) / 2;
     do {
-        if (((p->y > py) != (p->next->y > py)) && p->next->y != p->y &&
-            (px < (p->next->x - p->x) * (py - p->y) / (p->next->y - p->y) + p->x))
-            inside = !inside;
-        p = p->next;
+        const Node* n = p->next;
+        if (((p->y > py) != (n->y > py)) && (px < (n->x - p->x) * (py - p->y) / (n->y - p->y) + p->x)) inside = !inside;
+        p = n;
     } while (p != a);
 
     return inside;
