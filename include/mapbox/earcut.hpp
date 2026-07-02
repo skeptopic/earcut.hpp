@@ -92,7 +92,8 @@ private:
     Node* findHoleBridge(Node* hole, Node* outerNode);
     bool sectorContainsSector(const Node* m, const Node* p);
     void indexCurve(Node* start);
-    Node* sortLinked(Node* list);
+    void sortNodes(std::size_t n);
+    void radixPass(std::size_t n, Node** src, const uint32_t* srcZ, Node** dst, uint32_t* dstZ, uint32_t shift);
     int32_t zOrder(const double x_, const double y_);
     Node* getLeftmost(Node* start);
     bool pointInTriangle(double ax, double ay, double bx, double by, double cx, double cy, double px, double py) const;
@@ -193,6 +194,16 @@ private:
 
     std::unique_ptr<ObjectPool<Node>> nodes;
     std::vector<Node*> holeQueue;
+
+    // scratch buffers reused across calls and grown on demand: two node-ref arrays that
+    // ping-pong during the radix passes, plus parallel z-value arrays so the passes read
+    // z from contiguous memory instead of dereferencing each node. 256-entry histogram for
+    // 8-bit digits; the small histogram keeps per-call setup cheap (most rings are short)
+    std::vector<Node*> sortArr;
+    std::vector<Node*> sortBuf;
+    std::vector<uint32_t> zArr;
+    std::vector<uint32_t> zBuf;
+    uint32_t counts[256];
 };
 
 template <typename N>
@@ -587,91 +598,82 @@ bool Earcut<N>::sectorContainsSector(const Node* m, const Node* p) {
     return area(m->prev, m, p->prev) < 0 && area(p->next, m, m->next) < 0;
 }
 
-// interlink polygon nodes in z-order
+// interlink polygon nodes in z-order: collect into an array, sort by z, relink
 template <typename N>
 void Earcut<N>::indexCurve(Node* start) {
     assert(start);
     Node* p = start;
 
+    sortArr.clear();
     do {
-        p->z = p->z ? p->z : zOrder(p->x, p->y);
-        p->prevZ = p->prev;
-        p->nextZ = p->next;
+        p->z = zOrder(p->x, p->y);
+        sortArr.push_back(p);
         p = p->next;
     } while (p != start);
 
-    p->prevZ->nextZ = nullptr;
-    p->prevZ = nullptr;
+    const std::size_t n = sortArr.size();
+    sortNodes(n);
 
-    sortLinked(p);
+    Node* prev = nullptr;
+    for (std::size_t i = 0; i < n; i++) {
+        Node* node = sortArr[i];
+        node->prevZ = prev;
+        if (prev) prev->nextZ = node;
+        prev = node;
+    }
+    prev->nextZ = nullptr;
 }
 
-// Simon Tatham's linked list merge sort algorithm
-// http://www.chiark.greenend.org.uk/~sgtatham/algorithms/listsort.html
+// sort the first n nodes of sortArr by z, in place: insertion sort for small n (cheaper
+// than histogram setup), else LSD radix in four 8-bit passes (covering z's 30 bits)
 template <typename N>
-typename Earcut<N>::Node* Earcut<N>::sortLinked(Node* list) {
-    assert(list);
-    Node* p;
-    Node* q;
-    Node* e;
-    Node* tail;
-    int i, numMerges, pSize, qSize;
-    int inSize = 1;
-
-    for (;;) {
-        p = list;
-        list = nullptr;
-        tail = nullptr;
-        numMerges = 0;
-
-        while (p) {
-            numMerges++;
-            q = p;
-            pSize = 0;
-            for (i = 0; i < inSize; i++) {
-                pSize++;
-                q = q->nextZ;
-                if (!q) break;
+void Earcut<N>::sortNodes(std::size_t n) {
+    if (n <= 32) {
+        for (std::size_t i = 1; i < n; i++) {
+            Node* node = sortArr[i];
+            const int32_t z = node->z;
+            std::size_t j = i;
+            while (j > 0 && sortArr[j - 1]->z > z) {
+                sortArr[j] = sortArr[j - 1];
+                j--;
             }
-
-            qSize = inSize;
-
-            while (pSize > 0 || (qSize > 0 && q)) {
-                if (pSize == 0) {
-                    e = q;
-                    q = q->nextZ;
-                    qSize--;
-                } else if (qSize == 0 || !q) {
-                    e = p;
-                    p = p->nextZ;
-                    pSize--;
-                } else if (p->z <= q->z) {
-                    e = p;
-                    p = p->nextZ;
-                    pSize--;
-                } else {
-                    e = q;
-                    q = q->nextZ;
-                    qSize--;
-                }
-
-                if (tail)
-                    tail->nextZ = e;
-                else
-                    list = e;
-
-                e->prevZ = tail;
-                tail = e;
-            }
-
-            p = q;
+            sortArr[j] = node;
         }
+        return;
+    }
 
-        tail->nextZ = nullptr;
+    if (zArr.size() < n) {
+        zArr.resize(n);
+        zBuf.resize(n);
+        sortBuf.resize(n);
+    }
+    for (std::size_t i = 0; i < n; i++) zArr[i] = static_cast<uint32_t>(sortArr[i]->z);
 
-        if (numMerges <= 1) return list;
+    // even pass count lands the sorted result back in sortArr
+    radixPass(n, sortArr.data(), zArr.data(), sortBuf.data(), zBuf.data(), 0);
+    radixPass(n, sortBuf.data(), zBuf.data(), sortArr.data(), zArr.data(), 8);
+    radixPass(n, sortArr.data(), zArr.data(), sortBuf.data(), zBuf.data(), 16);
+    radixPass(n, sortBuf.data(), zBuf.data(), sortArr.data(), zArr.data(), 24);
+}
 
-        inSize *= 2;
+// one LSD radix pass: stably scatter the first n nodes (and their z) from src to dst,
+// bucketed by the 8-bit digit of z at the given bit shift
+template <typename N>
+void Earcut<N>::radixPass(std::size_t n, Node** src, const uint32_t* srcZ, Node** dst, uint32_t* dstZ, uint32_t shift) {
+    std::fill(std::begin(counts), std::end(counts), 0u);
+    for (std::size_t i = 0; i < n; i++) counts[(srcZ[i] >> shift) & 0xff]++;
+    // turn per-bucket counts into start offsets (prefix sum)
+    uint32_t sum = 0;
+    for (std::size_t b = 0; b < 256; b++) {
+        const uint32_t c = counts[b];
+        counts[b] = sum;
+        sum += c;
+    }
+    for (std::size_t i = 0; i < n; i++) {
+        const uint32_t z = srcZ[i];
+        const uint32_t pos = counts[(z >> shift) & 0xff]++;
+        dst[pos] = src[i];
+        dstZ[pos] = z;
     }
 }
 
