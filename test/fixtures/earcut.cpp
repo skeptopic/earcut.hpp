@@ -7,7 +7,7 @@ namespace fixtures {
 
 static const Fixture<short> earcut(
     "earcut",
-    558,
+    548,
     1e-14,
     0.17,
     {
