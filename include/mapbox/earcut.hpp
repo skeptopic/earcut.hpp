@@ -936,16 +936,16 @@ template <typename N>
 bool Earcut<N>::intersectsPolygon(const Node* a, const Node* b) {
     // diagonal bbox; an edge whose bbox can't overlap it can't intersect it, so
     // skip the orientation test for those (the common case — the diagonal is short)
-    const double minX = std::min(a->x, b->x);
-    const double maxX = std::max(a->x, b->x);
-    const double minY = std::min(a->y, b->y);
-    const double maxY = std::max(a->y, b->y);
+    const double diagMinX = std::min(a->x, b->x);
+    const double diagMaxX = std::max(a->x, b->x);
+    const double diagMinY = std::min(a->y, b->y);
+    const double diagMaxY = std::max(a->y, b->y);
 
     const Node* p = a;
     do {
         const Node* n = p->next;
-        if ((p->x > maxX && n->x > maxX) || (p->x < minX && n->x < minX) || (p->y > maxY && n->y > maxY) ||
-            (p->y < minY && n->y < minY)) {
+        if ((p->x > diagMaxX && n->x > diagMaxX) || (p->x < diagMinX && n->x < diagMinX) ||
+            (p->y > diagMaxY && n->y > diagMaxY) || (p->y < diagMinY && n->y < diagMinY)) {
             p = n;
             continue;
         }
