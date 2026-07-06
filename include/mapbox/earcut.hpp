@@ -74,6 +74,11 @@ private:
     Node* eliminateHoles(const Polygon& points, Node* outerNode);
     static bool compareXYSlope(const Node* a, const Node* b);
     Node* eliminateHole(Node* hole, Node* outerNode);
+    void buildBlockIndex(std::size_t maxNodes, std::size_t numHoles);
+    void indexSegment(Node* head, Node* stop);
+    void growBlock(Node* head, Node* tail);
+    Node* liveBlockStop(std::size_t b);
+    Node* liveBlockHead(std::size_t b);
     Node* findHoleBridge(Node* hole, Node* outerNode);
     bool sectorContainsSector(const Node* m, const Node* p);
     void indexCurve(Node* start);
@@ -193,6 +198,28 @@ private:
     std::vector<uint32_t> zArr;
     std::vector<uint32_t> zBuf;
     std::array<uint32_t, 256> counts;
+
+    // Block-bbox index for findHoleBridge (mapbox/earcut#183, ported from
+    // https://github.com/mapbox/earcut/commit/526aefd): one [minX,minY,maxX,maxY] bbox per K
+    // consecutive ring edges, in a flat array, so the leftward-ray scan can skip whole
+    // blocks in O(1) instead of walking the entire merged ring. Grown append-only — the outer
+    // ring seeds it, then each merged hole appends a segment (head node, stop node, K-blocks
+    // over head..stop); independent segments, not a ring tiling, since splices land mid-ring.
+    // Buffers are sized once from the input upper bound and reused across calls.
+    //
+    // filterPoints only drops collinear/coincident points, so a stale bbox stays a conservative
+    // superset of its live edges (never a false skip); the scan skips dead nodes (p->prev->next
+    // != p) and lazily advances a dead stop. Blocks are scanned in append (not ring) order, so
+    // the chosen bridge can differ from the un-indexed code — a different but equally valid result.
+    static constexpr std::size_t K = 16; // edges per block
+
+    std::vector<double> blockBBox; // [minX,minY,maxX,maxY] per block
+    std::size_t numBlocks = 0;
+    std::vector<Node*> blockHead; // first node of each block's segment
+    std::vector<Node*> blockStop; // node just past each block's segment (exclusive walk bound)
+
+    // true only while eliminateHoles merges holes, so removeNode keeps the block index live (growBlock)
+    bool indexActive = false;
 };
 
 template <typename N>
@@ -224,11 +251,7 @@ void Earcut<N>::operator()(const Polygon& points) {
     Node* outerNode = linkedList(points[0], true);
     if (!outerNode || outerNode->prev == outerNode->next) return;
 
-    if (points.size() > 1) {
-        outerNode = eliminateHoles(points, outerNode);
-        // collapse collinear/coincident points across the whole merged ring once before clipping
-        outerNode = filterPoints(outerNode);
-    }
+    if (points.size() > 1) outerNode = eliminateHoles(points, outerNode);
 
     // if the shape is not too simple, we'll use z-order curve hash later; calculate polygon bbox
     hashing = threshold < 0;
@@ -511,12 +534,21 @@ typename Earcut<N>::Node* Earcut<N>::eliminateHoles(const Polygon& points, Node*
     }
     std::sort(holeQueue.begin(), holeQueue.end(), compareXYSlope);
 
-    // process holes from left to right
+    // block-bbox index for findHoleBridge, grown append-only as holes merge (see notes
+    // above buildBlockIndex). Seed it with the outer ring, then append each merged hole.
+    buildBlockIndex(vertices, len - 1);
+    indexSegment(outerNode, outerNode);
+
+    // process holes from left to right; indexActive lets removeNode keep block bboxes live as
+    // filterPoints heals edges during merges (see growBlock)
+    indexActive = true;
     for (size_t i = 0; i < holeQueue.size(); i++) {
         outerNode = eliminateHole(holeQueue[i], outerNode);
     }
+    indexActive = false;
 
-    return outerNode;
+    // collapse collinear/coincident points across the whole merged ring once before clipping
+    return filterPoints(outerNode);
 }
 
 template <typename N>
@@ -538,7 +570,7 @@ bool Earcut<N>::compareXYSlope(const Node* a, const Node* b) {
     return ady * bdx < bdy * adx;
 }
 
-// find a bridge between vertices that connects hole with an outer ring and and link it
+// find a bridge between vertices that connects hole with an outer ring and link it
 template <typename N>
 typename Earcut<N>::Node* Earcut<N>::eliminateHole(Node* hole, Node* outerNode) {
     Node* bridge = findHoleBridge(hole, outerNode);
@@ -548,68 +580,174 @@ typename Earcut<N>::Node* Earcut<N>::eliminateHole(Node* hole, Node* outerNode) 
 
     Node* bridgeReverse = splitPolygon(bridge, hole);
 
-    // filter collinear points around the cuts
-    filterPoints(bridgeReverse, bridgeReverse->next);
+    // index the merged-in segment before filtering: in ring order the splice runs
+    // bridge -> hole -> bridgeReverse -> bridge2 -> (bridge's old next), covering the
+    // hole's edges and both new slit edges. filterPoints below only drops collinear /
+    // coincident points, so these bboxes stay valid (conservative) supersets.
+    Node* bridge2 = bridgeReverse->next;
+    indexSegment(bridge, bridge2->next);
 
-    // Check if input node was removed by the filtering
+    // heal collinear/coincident points around the two new slit edges
+    filterPoints(bridgeReverse, bridgeReverse->next);
     return filterPoints(bridge, bridge->next);
+}
+
+template <typename N>
+void Earcut<N>::buildBlockIndex(std::size_t maxNodes, std::size_t numHoles) {
+    // upper bound: every input node indexed once, +2 bridge nodes per hole, plus a partial
+    // trailing block per appended segment (outer ring + one per hole)
+    const std::size_t maxBlocks = (maxNodes + 2 * numHoles + K - 1) / K + numHoles + 2;
+    if (blockBBox.size() < maxBlocks * 4) {
+        blockBBox.resize(maxBlocks * 4);
+        blockHead.resize(maxBlocks);
+        blockStop.resize(maxBlocks);
+    }
+    numBlocks = 0;
+}
+
+// index the ring run head..stop (exclusive) as ceil(len / K) blocks; head == stop means
+// the whole ring. each block's bbox covers both endpoints of every edge it owns.
+template <typename N>
+void Earcut<N>::indexSegment(Node* head, Node* stop) {
+    Node* p = head;
+    do {
+        const std::size_t b = numBlocks++;
+        blockHead[b] = p;
+        double bMinX = p->x, bMinY = p->y, bMaxX = p->x, bMaxY = p->y;
+        std::size_t k = 0;
+        do {
+            Node* c = p->next;              // edge p->c; bbox must bound both endpoints
+            p->z = static_cast<int32_t>(b); // reuse z as the owning block during eliminateHoles (see growBlock)
+            if (p->x < bMinX) bMinX = p->x;
+            if (p->x > bMaxX) bMaxX = p->x;
+            if (p->y < bMinY) bMinY = p->y;
+            if (p->y > bMaxY) bMaxY = p->y;
+            if (c->x < bMinX) bMinX = c->x;
+            if (c->x > bMaxX) bMaxX = c->x;
+            if (c->y < bMinY) bMinY = c->y;
+            if (c->y > bMaxY) bMaxY = c->y;
+            p = c;
+        } while (++k < K && p != stop);
+        blockStop[b] = p;
+        const std::size_t g = b * 4;
+        blockBBox[g] = bMinX;
+        blockBBox[g + 1] = bMinY;
+        blockBBox[g + 2] = bMaxX;
+        blockBBox[g + 3] = bMaxY;
+    } while (p != stop);
+}
+
+// when filterPoints heals an edge head->tail (removing the collinear node between them), the
+// healed edge can extend past head's frozen block bbox if its old far endpoint lived in another
+// block; grow head's block bbox to cover tail so the leftward-ray prune can't false-skip it.
+template <typename N>
+void Earcut<N>::growBlock(Node* head, Node* tail) {
+    const std::size_t g = static_cast<std::size_t>(head->z) * 4;
+    if (tail->x < blockBBox[g]) blockBBox[g] = tail->x;
+    if (tail->y < blockBBox[g + 1]) blockBBox[g + 1] = tail->y;
+    if (tail->x > blockBBox[g + 2]) blockBBox[g + 2] = tail->x;
+    if (tail->y > blockBBox[g + 3]) blockBBox[g + 3] = tail->y;
+}
+
+// a removed node keeps its next pointer, and each hop lands on a node that was
+// removed later or is still live, so the walk always reaches the live ring
+template <typename N>
+typename Earcut<N>::Node* Earcut<N>::liveBlockStop(std::size_t b) {
+    Node* stop = blockStop[b];
+    while (stop->prev->next != stop) stop = stop->next;
+    blockStop[b] = stop;
+    return stop;
+}
+
+// the block's head node can be removed by filterPoints during merges; advance it to the next
+// live node so the walk doesn't start on (and immediately terminate at) a dead node. For the
+// single full-ring seed block (head == stop) the same forward advance keeps them equal, so the
+// do-while still laps the whole ring instead of collapsing to an empty walk.
+template <typename N>
+typename Earcut<N>::Node* Earcut<N>::liveBlockHead(std::size_t b) {
+    Node* head = blockHead[b];
+    while (head->prev->next != head) head = head->next;
+    blockHead[b] = head;
+    return head;
 }
 
 // David Eberly's algorithm for finding a bridge between hole and outer polygon
 template <typename N>
 typename Earcut<N>::Node* Earcut<N>::findHoleBridge(Node* hole, Node* outerNode) {
     Node* p = outerNode;
-    double hx = hole->x;
-    double hy = hole->y;
+    const double hx = hole->x;
+    const double hy = hole->y;
     double qx = -std::numeric_limits<double>::max();
     Node* m = nullptr;
 
-    // find a segment intersected by a ray from the hole's leftmost Vertex to the left;
-    // segment's endpoint with lesser x will be potential connection Vertex
+    // find a segment intersected by a ray from the hole's leftmost point to the left;
+    // segment's endpoint with lesser x will be potential connection point
     // unless they intersect at a vertex, then choose the vertex
     if (equals(hole, p)) return p;
-    do {
-        if (equals(hole, p->next))
-            return p->next;
-        else if (hy <= p->y && hy >= p->next->y && p->next->y != p->y) {
-            double x = p->x + (hy - p->y) * (p->next->x - p->x) / (p->next->y - p->y);
-            if (x <= hx && x > qx) {
-                qx = x;
-                m = p->x < p->next->x ? p : p->next;
-                if (x == hx) return m; // hole touches outer segment; pick leftmost endpoint
+
+    // scan blocks; skip any whose bbox can't hold a crossing that beats qx and lies left
+    // of hx (the prune Morton order can't express — explicit per-axis [minY,maxY]/[minX,maxX])
+    for (std::size_t b = 0, g = 0; b < numBlocks; b++, g += 4) {
+        if (hy < blockBBox[g + 1] || hy > blockBBox[g + 3] || blockBBox[g] > hx || blockBBox[g + 2] <= qx) continue;
+
+        // ensure the walk's exclusive bound is live so we don't overrun into other blocks
+        Node* stop = liveBlockStop(b);
+
+        p = liveBlockHead(b);
+        do {
+            if (p->prev->next == p) { // skip nodes removed by filterPoints (stale in the index)
+                if (equals(hole, p->next)) return p->next;
+                if (hy <= p->y && hy >= p->next->y && p->next->y != p->y) {
+                    const double x = p->x + (hy - p->y) * (p->next->x - p->x) / (p->next->y - p->y);
+                    if (x <= hx && x > qx) {
+                        qx = x;
+                        m = p->x < p->next->x ? p : p->next;
+                        if (x == hx) return m; // hole touches outer segment; pick leftmost endpoint
+                    }
+                }
             }
-        }
-        p = p->next;
-    } while (p != outerNode);
+            p = p->next;
+        } while (p != stop);
+    }
 
-    if (!m) return 0;
+    if (!m) return nullptr;
 
-    // look for points inside the triangle of hole Vertex, segment intersection and endpoint;
+    // look for points inside the triangle of hole point, segment intersection and endpoint;
     // if there are no points found, we have a valid connection;
-    // otherwise choose the Vertex of the minimum angle with the ray as connection Vertex
+    // otherwise choose the point of the minimum angle with the ray as connection point
 
-    const Node* stop = m;
+    const double mx = m->x;
+    const double my = m->y;
+    const double tminY = std::min(hy, my); // the triangle's y span; x span is [mx, hx]
+    const double tmaxY = std::max(hy, my);
     double tanMin = std::numeric_limits<double>::max();
-    double tanCur = 0;
 
-    p = m;
-    double mx = m->x;
-    double my = m->y;
+    // scan the same blocks; skip any whose bbox can't overlap the triangle's [mx,hx]x[tminY,tmaxY] box
+    for (std::size_t b = 0, g = 0; b < numBlocks; b++, g += 4) {
+        if (blockBBox[g + 2] < mx || blockBBox[g] > hx || blockBBox[g + 3] < tminY || blockBBox[g + 1] > tmaxY)
+            continue;
 
-    do {
-        if (hx >= p->x && p->x >= mx && hx != p->x &&
-            pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p->x, p->y)) {
-            tanCur = std::abs(hy - p->y) / (hx - p->x); // tangential
+        Node* stop = liveBlockStop(b);
 
-            if (locallyInside(p, hole) &&
-                (tanCur < tanMin || (tanCur == tanMin && (p->x > m->x || sectorContainsSector(m, p))))) {
-                m = p;
-                tanMin = tanCur;
+        p = liveBlockHead(b);
+        do {
+            if (p->prev->next == p && hx >= p->x && p->x >= mx && hx != p->x && // skip dead nodes
+                pointInTriangle(hy < my ? hx : qx, hy, mx, my, hy < my ? qx : hx, hy, p->x, p->y)) {
+                const double tanCur = std::abs(hy - p->y) / (hx - p->x); // tangential
+
+                // if hole point sits on p's horizontal edge (T-junction touch): the bridge runs
+                // along that edge — locallyInside rejects it as collinear, but it's valid
+                if ((locallyInside(p, hole) || (p->y == hy && p->next->y == hy && p->next->x > hx)) &&
+                    (tanCur < tanMin ||
+                     (tanCur == tanMin && (p->x > m->x || (p->x == m->x && sectorContainsSector(m, p)))))) {
+                    m = p;
+                    tanMin = tanCur;
+                }
             }
-        }
 
-        p = p->next;
-    } while (p != stop);
+            p = p->next;
+        } while (p != stop);
+    }
 
     return m;
 }
@@ -628,6 +766,7 @@ void Earcut<N>::indexCurve(Node* start) {
 
     sortArr.clear();
     do {
+        // always (re)compute: z may still hold a block index left over from eliminateHoles
         p->z = zOrder(p->x, p->y);
         sortArr.push_back(p);
         p = p->next;
@@ -892,6 +1031,9 @@ void Earcut<N>::removeNode(Node* p) {
 
     if (p->prevZ) p->prevZ->nextZ = p->nextZ;
     if (p->nextZ) p->nextZ->prevZ = p->prevZ;
+
+    // keep the hole-bridge index's block bboxes covering the healed prev->next edge
+    if (indexActive) growBlock(p->prev, p->next);
 }
 } // namespace detail
 
