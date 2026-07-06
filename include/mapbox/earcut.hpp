@@ -87,7 +87,7 @@ private:
     template <typename Ring>
     Node* linkedList(const Ring& points, const bool clockwise);
     Node* filterPoints(Node* start, Node* end = nullptr);
-    void earcutLinked(Node* ear, int pass = 0);
+    void earcutLinked(Node* ear);
     bool isEar(Node* ear);
     bool isEarHashed(Node* ear);
     Node* cureLocalIntersections(Node* start);
@@ -107,9 +107,8 @@ private:
     bool isValidDiagonal(Node* a, Node* b);
     double area(const Node* p, const Node* q, const Node* r) const;
     bool equals(const Node* p1, const Node* p2);
-    bool intersects(const Node* p1, const Node* q1, const Node* p2, const Node* q2);
+    bool intersects(const Node* p1, const Node* q1, const Node* p2, const Node* q2, bool includeBoundary = true);
     bool onSegment(const Node* p, const Node* q, const Node* r);
-    int sign(double val);
     bool intersectsPolygon(const Node* a, const Node* b);
     bool locallyInside(const Node* a, const Node* b);
     bool middleInside(const Node* a, const Node* b);
@@ -119,6 +118,11 @@ private:
     void removeNode(Node* p);
 
     bool hashing;
+
+    // set by filterPoints whenever it removes at least one node; read by earcutLinked's stall
+    // handler to decide whether another clip pass is worth attempting before the costlier stages
+    bool filteredOut = false;
+
     double minX, maxX;
     double minY, maxY;
     double inv_size = 0;
@@ -242,7 +246,11 @@ void Earcut<N>::operator()(const Polygon& points) {
     Node* outerNode = linkedList(points[0], true);
     if (!outerNode || outerNode->prev == outerNode->next) return;
 
-    if (points.size() > 1) outerNode = eliminateHoles(points, outerNode);
+    if (points.size() > 1) {
+        outerNode = eliminateHoles(points, outerNode);
+        // collapse collinear/coincident points across the whole merged ring once before clipping
+        outerNode = filterPoints(outerNode);
+    }
 
     // if the shape is not too simple, we'll use z-order curve hash later; calculate polygon bbox
     hashing = threshold < 0;
@@ -309,25 +317,29 @@ typename Earcut<N>::Node* Earcut<N>::linkedList(const Ring& points, const bool c
     return last;
 }
 
-// eliminate colinear or duplicate points
+// Remove collinear or coincident points; removability depends only on a node's immediate
+// neighbors, so we sweep forward and re-check the predecessor after each removal. With no `end`
+// we sweep the whole ring, lapping until nothing is removable (the fixpoint the clipper needs).
+// With an explicit `end` we heal only the dirty window around a bridge/diagonal cut, stopping at
+// `end` rather than lapping — O(window) instead of O(ring).
 template <typename N>
 typename Earcut<N>::Node* Earcut<N>::filterPoints(Node* start, Node* end) {
     if (!end) end = start;
+    const bool full = end == start;
 
     Node* p = start;
     bool again;
     do {
         again = false;
-
-        if (!p->steiner && (equals(p, p->next) || area(p->prev, p, p->next) == 0)) {
+        if (p != p->next && !p->steiner && (equals(p, p->next) || area(p->prev, p, p->next) == 0)) {
+            if (full || p == end) end = p->prev; // pull the stop bound back past the removal
+            filteredOut = true;
             removeNode(p);
-            p = end = p->prev;
-
-            if (p == p->next) break;
+            p = p->prev; // re-check the predecessor
             again = true;
-
-        } else {
+        } else if (full || p != end) {
             p = p->next;
+            again = !full; // local heal: keep looping until the sweep reaches end
         }
     } while (again || p != end);
 
@@ -336,20 +348,19 @@ typename Earcut<N>::Node* Earcut<N>::filterPoints(Node* start, Node* end) {
 
 // main ear slicing loop which triangulates a polygon (given as a linked list)
 template <typename N>
-void Earcut<N>::earcutLinked(Node* ear, int pass) {
+void Earcut<N>::earcutLinked(Node* ear) {
     if (!ear) return;
 
     // interlink polygon nodes in z-order
-    if (!pass && hashing) indexCurve(ear);
+    if (hashing) indexCurve(ear);
 
     Node* stop = ear;
-    Node* prev;
-    Node* next;
+    bool cured = false;
 
     // iterate through ears, slicing them one by one
     while (ear->prev != ear->next) {
-        prev = ear->prev;
-        next = ear->next;
+        Node* prev = ear->prev;
+        Node* next = ear->next;
 
         if (hashing ? isEarHashed(ear) : isEar(ear)) {
             // cut off the triangle
@@ -358,11 +369,8 @@ void Earcut<N>::earcutLinked(Node* ear, int pass) {
             indices.emplace_back(next->i);
 
             removeNode(ear);
-
-            // skipping the next vertice leads to less sliver triangles
-            ear = next->next;
-            stop = next->next;
-
+            ear = next;
+            stop = next;
             continue;
         }
 
@@ -370,18 +378,25 @@ void Earcut<N>::earcutLinked(Node* ear, int pass) {
 
         // if we looped through the whole remaining polygon and can't find any more ears
         if (ear == stop) {
-            // try filtering points and slicing again
-            if (!pass) earcutLinked(filterPoints(ear), 1);
+            // try filtering collinear/coincident points and slicing again — repeat as long as
+            // filtering actually removes nodes, since each removal can expose new ears
+            filteredOut = false;
+            ear = filterPoints(ear);
+            if (filteredOut) {
+                stop = ear;
+                continue;
+            }
 
-            // if this didn't work, try curing all small self-intersections locally
-            else if (pass == 1) {
-                ear = cureLocalIntersections(filterPoints(ear));
-                earcutLinked(ear, 2);
+            // filtering is exhausted: cure small local self-intersections once, then retry
+            if (!cured) {
+                ear = cureLocalIntersections(ear);
+                stop = ear;
+                cured = true;
+                continue;
+            }
 
-                // as a last resort, try splitting the remaining polygon into two
-            } else if (pass == 2)
-                splitEarcut(ear);
-
+            // as a last resort, try splitting the remaining polygon into two
+            splitEarcut(ear);
             break;
         }
     }
@@ -456,12 +471,12 @@ bool Earcut<N>::isEarHashed(Node* ear) {
 template <typename N>
 typename Earcut<N>::Node* Earcut<N>::cureLocalIntersections(Node* start) {
     Node* p = start;
+    bool cured = false;
     do {
         Node* a = p->prev;
         Node* b = p->next->next;
 
-        // a self-intersection where edge (v[i-1],v[i]) intersects (v[i+1],v[i+2])
-        if (!equals(a, b) && intersects(a, p, p->next, b) && locallyInside(a, b) && locallyInside(b, a)) {
+        if (intersects(a, p, p->next, b, false) && locallyInside(a, b) && locallyInside(b, a)) {
             indices.emplace_back(a->i);
             indices.emplace_back(p->i);
             indices.emplace_back(b->i);
@@ -471,11 +486,12 @@ typename Earcut<N>::Node* Earcut<N>::cureLocalIntersections(Node* start) {
             removeNode(p->next);
 
             p = start = b;
+            cured = true;
         }
         p = p->next;
     } while (p != start);
 
-    return filterPoints(p);
+    return cured ? filterPoints(p) : p;
 }
 
 // try splitting polygon into two and triangulate them independently
@@ -773,15 +789,17 @@ bool Earcut<N>::equals(const Node* p1, const Node* p2) {
     return p1->x == p2->x && p1->y == p2->y;
 }
 
-// check if two segments intersect
+// check if two segments intersect; by default includes collinear boundary touches
 template <typename N>
-bool Earcut<N>::intersects(const Node* p1, const Node* q1, const Node* p2, const Node* q2) {
-    int o1 = sign(area(p1, q1, p2));
-    int o2 = sign(area(p1, q1, q2));
-    int o3 = sign(area(p2, q2, p1));
-    int o4 = sign(area(p2, q2, q1));
+bool Earcut<N>::intersects(const Node* p1, const Node* q1, const Node* p2, const Node* q2, bool includeBoundary) {
+    const double o1 = area(p1, q1, p2);
+    const double o2 = area(p1, q1, q2);
+    const double o3 = area(p2, q2, p1);
+    const double o4 = area(p2, q2, q1);
 
-    if (o1 != o2 && o3 != o4) return true; // general case
+    if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+
+    if (!includeBoundary) return false;
 
     if (o1 == 0 && onSegment(p1, p2, q1)) return true; // p1, q1 and p2 are collinear and p2 lies on p1q1
     if (o2 == 0 && onSegment(p1, q2, q1)) return true; // p1, q1 and q2 are collinear and q2 lies on p1q1
@@ -796,11 +814,6 @@ template <typename N>
 bool Earcut<N>::onSegment(const Node* p, const Node* q, const Node* r) {
     return q->x <= std::max<double>(p->x, r->x) && q->x >= std::min<double>(p->x, r->x) &&
            q->y <= std::max<double>(p->y, r->y) && q->y >= std::min<double>(p->y, r->y);
-}
-
-template <typename N>
-int Earcut<N>::sign(double val) {
-    return (0.0 < val) - (val < 0.0);
 }
 
 // check if a polygon diagonal intersects any polygon segments
