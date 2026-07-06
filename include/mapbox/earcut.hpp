@@ -62,28 +62,6 @@ private:
         Node* nextZ = nullptr;
     };
 
-    // Cache-optimized Triangle structure for repeated geometric tests
-    struct Triangle {
-        const double ax, ay;
-        const double bx, by;
-        const double cx, cy;
-
-        Triangle(const Node* a, const Node* b, const Node* c)
-            : ax(a->x), ay(a->y), bx(b->x), by(b->y), cx(c->x), cy(c->y) {}
-
-        inline double area() const { return (by - ay) * (cx - bx) - (bx - ax) * (cy - by); }
-
-        inline bool containsPoint(double px, double py) const {
-            return (cx - px) * (ay - py) >= (ax - px) * (cy - py) && (ax - px) * (by - py) >= (bx - px) * (ay - py) &&
-                   (bx - px) * (cy - py) >= (cx - px) * (by - py);
-        }
-
-        // check if a point lies within a convex triangle but false if its equal to the first point of the triangle
-        inline bool containsPointExceptFirst(double px, double py) const {
-            return !(ax == px && ay == py) && containsPoint(px, py);
-        }
-    };
-
     template <typename Ring>
     Node* linkedList(const Ring& points, const bool clockwise);
     Node* filterPoints(Node* start, Node* end = nullptr);
@@ -362,7 +340,7 @@ void Earcut<N>::earcutLinked(Node* ear) {
         Node* prev = ear->prev;
         Node* next = ear->next;
 
-        if (hashing ? isEarHashed(ear) : isEar(ear)) {
+        if (area(prev, ear, next) < 0 && (hashing ? isEarHashed(ear) : isEar(ear))) {
             // cut off the triangle
             indices.emplace_back(prev->i);
             indices.emplace_back(ear->i);
@@ -405,65 +383,61 @@ void Earcut<N>::earcutLinked(Node* ear) {
 // check whether a polygon node forms a valid ear with adjacent nodes
 template <typename N>
 bool Earcut<N>::isEar(Node* ear) {
+    // reflex check (area(a, b, c) >= 0) is hoisted into the earcutLinked caller
     const Node* a = ear->prev;
     const Node* b = ear;
     const Node* c = ear->next;
+    const double ax = a->x, bx = b->x, cx = c->x, ay = a->y, by = b->y, cy = c->y;
 
-    // Create triangle with cached coordinates and bounding box
-    const Triangle tri(a, b, c);
-    if (tri.area() >= 0) return false; // reflex, can't be an ear
+    // triangle bbox
+    const double x0 = std::min(ax, std::min(bx, cx));
+    const double y0 = std::min(ay, std::min(by, cy));
+    const double x1 = std::max(ax, std::max(bx, cx));
+    const double y1 = std::max(ay, std::max(by, cy));
 
-    // now make sure we don't have other points inside the potential ear
-    Node* p = ear->next->next;
-
-    while (p != ear->prev) {
-        if (tri.containsPointExceptFirst(p->x, p->y) && area(p->prev, p, p->next) >= 0) return false;
+    // make sure we don't have other points inside the potential ear
+    Node* p = c->next;
+    while (p != a) {
+        if (p->x >= x0 && p->x <= x1 && p->y >= y0 && p->y <= y1 && !(ax == p->x && ay == p->y) &&
+            pointInTriangle(ax, ay, bx, by, cx, cy, p->x, p->y) && area(p->prev, p, p->next) >= 0)
+            return false;
         p = p->next;
     }
-
     return true;
 }
 
 template <typename N>
 bool Earcut<N>::isEarHashed(Node* ear) {
+    // reflex check is hoisted into the earcutLinked caller (see isEar)
     const Node* a = ear->prev;
     const Node* b = ear;
     const Node* c = ear->next;
+    const double ax = a->x, bx = b->x, cx = c->x, ay = a->y, by = b->y, cy = c->y;
 
-    // Create triangle with cached coordinates and bounding box
-    const Triangle tri(a, b, c);
-    if (tri.area() >= 0) return false; // reflex, can't be an ear
-
-    // triangle bbox; min & max are calculated like this for speed
-    const double minTX = std::min<double>(tri.ax, std::min<double>(tri.bx, tri.cx));
-    const double minTY = std::min<double>(tri.ay, std::min<double>(tri.by, tri.cy));
-    const double maxTX = std::max<double>(tri.ax, std::max<double>(tri.bx, tri.cx));
-    const double maxTY = std::max<double>(tri.ay, std::max<double>(tri.by, tri.cy));
+    // triangle bbox
+    const double x0 = std::min(ax, std::min(bx, cx));
+    const double y0 = std::min(ay, std::min(by, cy));
+    const double x1 = std::max(ax, std::max(bx, cx));
+    const double y1 = std::max(ay, std::max(by, cy));
 
     // z-order range for the current triangle bbox;
-    const int32_t minZ = zOrder(minTX, minTY);
-    const int32_t maxZ = zOrder(maxTX, maxTY);
+    const int32_t minZ = zOrder(x0, y0);
+    const int32_t maxZ = zOrder(x1, y1);
 
-    // first look for points inside the triangle in increasing z-order
-    Node* p = ear->nextZ;
-
-    while (p && p->z <= maxZ) {
-        if (p != ear->prev && p != ear->next && tri.containsPointExceptFirst(p->x, p->y) &&
-            area(p->prev, p, p->next) >= 0)
-            return false;
-        p = p->nextZ;
-    }
-
-    // then look for points in decreasing z-order
-    p = ear->prevZ;
-
-    while (p && p->z >= minZ) {
-        if (p != ear->prev && p != ear->next && tri.containsPointExceptFirst(p->x, p->y) &&
-            area(p->prev, p, p->next) >= 0)
+    Node* p = ear->prevZ;
+    while (p && p->z >= minZ) { // look for points inside the triangle in decreasing z-order
+        if (p->x >= x0 && p->x <= x1 && p->y >= y0 && p->y <= y1 && p != c && !(ax == p->x && ay == p->y) &&
+            pointInTriangle(ax, ay, bx, by, cx, cy, p->x, p->y) && area(p->prev, p, p->next) >= 0)
             return false;
         p = p->prevZ;
     }
-
+    Node* n = ear->nextZ;
+    while (n && n->z <= maxZ) { // look for points in increasing z-order
+        if (n->x >= x0 && n->x <= x1 && n->y >= y0 && n->y <= y1 && n != c && !(ax == n->x && ay == n->y) &&
+            pointInTriangle(ax, ay, bx, by, cx, cy, n->x, n->y) && area(n->prev, n, n->next) >= 0)
+            return false;
+        n = n->nextZ;
+    }
     return true;
 }
 
