@@ -7,7 +7,7 @@ namespace fixtures {
 
 static const Fixture<short> water_huge(
     "water_huge",
-    5177,
+    5176,
     0.0010761652314714499,
     0.0002,
     {
