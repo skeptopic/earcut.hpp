@@ -15,6 +15,7 @@ std::vector<mapbox::fixtures::FixtureTester*> getBenchmarkFixtures() {
                                              "empty_square",
                                              "water_huge",
                                              "water_huge2",
+                                             "water_huge3",
                                              "water",
                                              "water2",
                                              "water3",
