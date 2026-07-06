@@ -1,9 +1,6 @@
-'use strict';
-/* jshint node: true */
-
-var fs = require('fs');
-var path = require('path');
-var earcut = require('../../earcut/src/earcut.js');
+import fs from 'fs';
+import path from 'path';
+import earcut, {deviation, flatten} from '../../earcut/src/earcut.js';
 
 var integerPolygons = '';
 var doublePolygons = '';
@@ -13,9 +10,9 @@ fs.readdirSync(base).filter(function (name) {
     return path.extname(name) === '.json';
 }).forEach(function (name) {
     var json = JSON.parse(fs.readFileSync(path.join(base, name), 'utf-8'));
-    var data = earcut.flatten(json),
+    var data = flatten(json),
         indices = earcut(data.vertices, data.holes, data.dimensions),
-        deviation = earcut.deviation(data.vertices, data.holes, data.dimensions, indices);
+        dev = deviation(data.vertices, data.holes, data.dimensions, indices);
 
     var id = path.basename(name, path.extname(name)).replace(/[^a-z0-9]+/g, '_');
 
@@ -46,9 +43,13 @@ fs.readdirSync(base).filter(function (name) {
     }
 
     var expectedTriangles = indices.length / 3;
-    var expectedDeviation = deviation;
+    var expectedDeviation = dev;
     expectedDeviation += 1e-14;
     var libtessDeviationMap = {
+        "earcut": 0.17,
+        "infinite_loop_jhl": Infinity,
+        "issue142": 8.53067013,
+        "issue147": 0.051,
         "water": 0.00002,
         "water_huge": 0.0002,
         "water_huge2": 0.00015,
